@@ -126,21 +126,26 @@ function gameRules(h) {
   return { letters, common, valid: w => w.length >= 3 && [...w].every(c => letters.has(c)) && common.every(c => w.includes(c)) };
 }
 
-function parseWords(raw, valid) {
-  let text = raw.normalize('NFC'), declared = null;
+// Treu l'embolcall del text del joc: "Has trobat 3 paraules…: ema, remar. Puntuació…"
+function unwrap(raw) {
+  const text = raw.normalize('NFC');
   const head = /Has trobat\s+(\d+)[^:]*(?::|$)/i.exec(text);
-  if (head) {
-    declared = +head[1];
-    text = text.slice(head.index + head[0].length).split(/Puntuació/i)[0];
-  }
+  if (!head) return { text, declared: null };
+  return { text: text.slice(head.index + head[0].length).split(/Puntuació/i)[0], declared: +head[1] };
+}
+
+function parseWords(raw, valid) {
+  let { text, declared } = unwrap(raw);
   const words = new Set(), rejected = [];
+  // El joc mostra alguns verbs amb pronom ("emmarar-se") però els compta sense.
+  text = text.replace(/([a-zà-ÿ]+r)-se(?![a-zà-ÿ])/gi, (all, verb) => valid(norm(verb)) ? verb : all);
   for (const entry of text.split(/[,;\n]+/).map(s => s.trim()).filter(s => norm(s))) {
     const tokens = entry.split(/\s+/).filter(norm);
     const good = [...new Set(tokens.map(norm).filter(valid))];
     if (!good.length) {
       if (valid(norm(entry))) words.add(norm(entry));
       else rejected.push(entry.replace(/\.$/, ''));
-    } else if (head) {
+    } else if (declared !== null) {
       // Text del joc: cada entrada és una sola paraula ("mama o mamà", "al dedins de").
       words.add(good.sort((a, b) => b.length - a.length)[0]);
     } else {
