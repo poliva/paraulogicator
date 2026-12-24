@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="ca">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Paraulogicator</title>
+<style>
+  :root { --bg:#faf8f3; --card:#fff; --ink:#222; --soft:#6d6a63; --line:#ddd8cc; --hit:#ffe58a; --hit-ink:#4a3900; --warn:#a33a1b; --btn:#222; --btn-ink:#fff; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#191a1c; --card:#232528; --ink:#eee; --soft:#a5a39d; --line:#3b3e42; --hit:#6b5611; --hit-ink:#fff3c4; --warn:#ff9d7e; --btn:#eee; --btn-ink:#191a1c; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui, sans-serif; }
+  main { max-width:1100px; margin:0 auto; padding:24px 16px 48px; display:grid; gap:24px; grid-template-columns:minmax(0,2fr) minmax(0,3fr); align-items:start; }
+  header { grid-column:1/-1; }
+  h1 { margin:0; font-size:1.6rem; }
+  h2 { margin:0 0 8px; font-size:1.15rem; }
+  h3 { margin:20px 0 6px; font-size:.95rem; }
+  p { margin:0; }
+  .soft { color:var(--soft); font-size:.9rem; }
+  label { display:block; font-weight:600; margin-bottom:4px; }
+  textarea { width:100%; padding:10px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:inherit; font:15px/1.45 system-ui, sans-serif; resize:vertical; }
+  #words { height:130px; margin-bottom:16px; }
+  #hints { height:260px; }
+  button { font:inherit; font-weight:600; padding:7px 14px; border-radius:8px; border:1px solid var(--btn); background:var(--btn); color:var(--btn-ink); cursor:pointer; }
+  button.plain { background:none; color:inherit; border-color:var(--line); }
+  button:focus-visible, textarea:focus-visible { outline:3px solid #d9a900; outline-offset:1px; }
+  .buttons { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+  #out { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:20px; min-height:200px; }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; margin-top:12px; font-variant-numeric:tabular-nums; }
+  th, td { padding:5px 8px; text-align:center; border-bottom:1px solid var(--line); }
+  tr > :last-child, tr:last-child > * { font-weight:700; }
+  tbody th { font-size:1.1rem; }
+  td.zero { color:var(--soft); opacity:.55; font-weight:400; }
+  .hit { background:var(--hit); color:var(--hit-ink); opacity:1 !important; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; }
+  .chip { padding:1px 9px; border:1px solid var(--line); border-radius:6px; }
+  .chip.zero { text-decoration:line-through; opacity:.6 !important; }
+  #warn { color:var(--warn); margin:10px 0 0; padding-left:20px; }
+  #warn:empty { display:none; }
+  @media (max-width:760px) { main { grid-template-columns:minmax(0,1fr); } th, td { padding:5px 4px; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Paraulogicator</h1>
+    <p class="soft">Les pistes del Paraulògic, descomptant les paraules que ja teniu.</p>
+  </header>
+
+  <section>
+    <label for="words">Paraules trobades</label>
+    <textarea id="words" spellcheck="false" placeholder="Has trobat 3 paraules…: ema, mama o mamà, remar.&#10;&#10;També podeu escriure-les soltes: ema mama remar"></textarea>
+    <label for="hints">Pistes</label>
+    <textarea id="hints" spellcheck="false" placeholder="Obriu «Pistes» al joc, seleccioneu-ho tot, des de la graella fins als subconjunts, i enganxeu-ho aquí."></textarea>
+    <div class="buttons"><button class="plain" id="clear">Buida-ho tot</button></div>
+  </section>
+
+  <section id="out" aria-live="polite"></section>
+</main>
+
+<script id="core">
+// Mateixa forma en què el joc compta les paraules: sense accents, guionets ni punt volat; la ç es conserva.
+function norm(w) {
+  return w.toLowerCase().normalize('NFC').replace(/ç/g, '\u0001').normalize('NFD')
+    .replace(/[̀-ͯ]/g, '').replace(/\u0001/g, 'ç').replace(/[^a-zç]/g, '');
+}
+
+const SECTIONS = [
+  ['prefix2', /Prefix(?:os)? de dues lletres\s*:?/i],
+  ['prefix3', /Prefix(?:os)? freqüents? de tres lletres\s*:?/i],
+  ['sufix3', /Sufix(?:os)? freqüents? de tres lletres\s*:?/i],
+  ['tutis', /Hi ha \d+ tutis?/i],
+  ['palindroms', /Hi ha \d+ palíndroms?/i],
+  ['quadrats', /Hi ha \d+ mots? quadrats?/i],
+  ['subconjunts', /Subconjunts\s*:?/i],
+];
+
+function parseHints(raw) {
+  const text = raw.normalize('NFC');
+  const marks = SECTIONS.map(([key, re]) => ({ key, m: re.exec(text) })).filter(x => x.m)
+    .map(x => ({ key: x.key, start: x.m.index, end: x.m.index + x.m[0].length }))
+    .sort((a, b) => a.start - b.start);
+  const h = { grid: parseGrid(text.slice(0, marks.length ? marks[0].start : text.length)) };
+  marks.forEach((mark, i) => {
+    const body = text.slice(mark.end, marks[i + 1]?.start);
+    const counts = new Map();
+    if (/^(tutis|palindroms|quadrats)$/.test(mark.key)) {
+      // "Hi ha 1 tuti de 6 lletres" o bé "Hi ha 5 palíndroms: - 3 de 3 lletres - 2 de 5 lletres"
+      const one = /^\s*de (\d+) lletres/i.exec(body);
+      if (one) counts.set(one[1], +/\d+/.exec(text.slice(mark.start, mark.end))[0]);
+      else for (const m of body.matchAll(/(\d+) de (\d+) lletres/gi)) counts.set(m[2], +m[1]);
+    } else {
+      for (const m of body.matchAll(/([a-zç]+)\s*-\s*(\d+)/gi)) counts.set(m[1].toLowerCase(), +m[2]);
+    }
+    h[mark.key] = counts;
+  });
+  return h;
+}
+
+// Llegeix la graella per ordre, tant si s'ha enganxat amb tabuladors com amb espais o salts de línia.
+function parseGrid(text) {
+  const tokens = text.split(/\s+/).filter(Boolean);
+  let i = tokens.findIndex(t => /^\d+$/.test(t));
+  if (i < 0) return null;
+  const lengths = [];
+  while (/^\d+$/.test(tokens[i] || '')) lengths.push(+tokens[i++]);
+  if (/^[ΣΣ∑]$/.test(tokens[i] || '')) i++;
+  const rows = new Map();
+  while (/^[a-zç]$/i.test(tokens[i] || '')) {
+    const letter = tokens[i++].toLowerCase();
+    const cells = tokens.slice(i, i + lengths.length).map(Number);
+    if (cells.length < lengths.length || cells.some(Number.isNaN)) return null;
+    rows.set(letter, cells);
+    i += lengths.length;
+    if (/^\d+$/.test(tokens[i] || '')) i++; // total de la fila: es recalcula
+  }
+  return rows.size ? { lengths, rows } : null;
+}
+
+function gameRules(h) {
+  const sets = [...(h.subconjunts || new Map()).keys()];
+  const letters = new Set([...sets.join(''), ...(h.grid ? h.grid.rows.keys() : [])]);
+  const common = sets.length ? [...sets[0]].filter(c => sets.every(s => s.includes(c))) : [];
+  return { letters, common, valid: w => w.length >= 3 && [...w].every(c => letters.has(c)) && common.every(c => w.includes(c)) };
+}
+
+function parseWords(raw, valid) {
+  let text = raw.normalize('NFC'), declared = null;
+  const head = /Has trobat\s+(\d+)[^:]*(?::|$)/i.exec(text);
+  if (head) {
+    declared = +head[1];
+    text = text.slice(head.index + head[0].length).split(/Puntuació/i)[0];
+  }
+  const words = new Set(), rejected = [];
+  for (const entry of text.split(/[,;\n]+/).map(s => s.trim()).filter(s => norm(s))) {
+    const tokens = entry.split(/\s+/).filter(norm);
+    const good = [...new Set(tokens.map(norm).filter(valid))];
+    if (!good.length) {
+      if (valid(norm(entry))) words.add(norm(entry));
+      else rejected.push(entry.replace(/\.$/, ''));
+    } else if (head) {
+      // Text del joc: cada entrada és una sola paraula ("mama o mamà", "al dedins de").
+      words.add(good.sort((a, b) => b.length - a.length)[0]);
+    } else {
+      good.forEach(w => words.add(w));
+      tokens.filter(t => norm(t).length >= 3 && !valid(norm(t))).forEach(t => rejected.push(t));
+    }
+  }
+  return { words: [...words], rejected, declared };
+}
+
+function update(h, words) {
+  const { letters } = gameRules(h);
+  const r = { misfits: new Set() };
+  const take = (map, key, w) => {
+    const c = map.get(key);
+    if (!c || c.left === 0) r.misfits.add(w); else c.left--;
+  };
+  const track = m => m && new Map([...m].map(([k, n]) => [k, { was: n, left: n }]));
+  for (const [key] of SECTIONS) if (h[key]) r[key] = track(h[key]);
+  r.lengths = h.grid.lengths;
+  r.rows = new Map([...h.grid.rows].map(([l, cells]) => [l, cells.map(n => ({ was: n, left: n }))]));
+  for (const w of words) {
+    const cell = r.rows.get(w[0])?.[r.lengths.indexOf(w.length)];
+    if (!cell || cell.left === 0) r.misfits.add(w); else cell.left--;
+    const len = String(w.length), set = [...new Set(w)].sort((a, b) => a.localeCompare(b, 'ca')).join('');
+    if (r.prefix2) take(r.prefix2, w.slice(0, 2), w);
+    if (r.prefix3?.has(w.slice(0, 3))) take(r.prefix3, w.slice(0, 3), w);
+    if (r.sufix3?.has(w.slice(-3))) take(r.sufix3, w.slice(-3), w);
+    if (r.tutis && set.length === letters.size) take(r.tutis, len, w);
+    if (r.palindroms && w === [...w].reverse().join('')) take(r.palindroms, len, w);
+    if (r.quadrats && w.length % 2 === 0 && w.slice(0, w.length / 2) === w.slice(w.length / 2)) take(r.quadrats, len, w);
+    if (r.subconjunts) {
+      const key = [...r.subconjunts.keys()].find(k => k.length === set.length && [...k].every(c => set.includes(c)));
+      take(r.subconjunts, key, w);
+    }
+  }
+  const add = cells => cells.reduce((s, c) => ({ was: s.was + c.was, left: s.left + c.left }), { was: 0, left: 0 });
+  r.rowTotals = new Map([...r.rows].map(([l, cells]) => [l, add(cells)]));
+  r.colTotals = r.lengths.map((_, i) => add([...r.rows.values()].map(cells => cells[i])));
+  r.total = add(r.colTotals);
+  return r;
+}
+
+const TITLES = {
+  prefix2: 'Prefixos de dues lletres', prefix3: 'Prefixos freqüents de tres lletres',
+  sufix3: 'Sufixos freqüents de tres lletres', tutis: 'Tutis', palindroms: 'Palíndroms',
+  quadrats: 'Mots quadrats', subconjunts: 'Subconjunts',
+};
+const byLength = key => /^(tutis|palindroms|quadrats)$/.test(key);
+
+function toText(r) {
+  const line = (name, cells) => [name, ...cells.map(c => c.left)].join('\t');
+  const out = ['Pistes actualitzades', ['', ...r.lengths, 'Σ'].join('\t')];
+  for (const [l, cells] of r.rows) out.push(line(l, [...cells, r.rowTotals.get(l)]));
+  out.push(line('Σ', [...r.colTotals, r.total]));
+  for (const [key] of SECTIONS) {
+    if (!r[key]) continue;
+    const left = [...r[key]].filter(([, c]) => c.left > 0);
+    out.push(TITLES[key] + ': ' + (left.length
+      ? left.map(([k, c]) => byLength(key) ? `${c.left} de ${k} lletres` : `${k}-${c.left}`).join(byLength(key) ? ', ' : ' ')
+      : 'cap més'));
+  }
+  return out.join('\n');
+}
+</script>
+
+<script>
+const $ = id => document.getElementById(id);
+const store = {
+  get(k) { try { return localStorage.getItem('paraulogicator.' + k) || ''; } catch { return ''; } },
+  set(k, v) { try { localStorage.setItem('paraulogicator.' + k, v); } catch {} },
+};
+
+function el(tag, props = {}, ...children) {
+  const n = Object.assign(document.createElement(tag), props);
+  n.append(...children);
+  return n;
+}
+function mark(node, c) {
+  if (c.left === 0) node.classList.add('zero');
+  if (c.left !== c.was) { node.classList.add('hit'); node.title = `N'hi havia ${c.was}, n'heu trobat ${c.was - c.left}`; }
+  return node;
+}
+const td = c => mark(el('td', { textContent: c.left }), c);
+
+function render() {
+  const out = $('out');
+  store.set('words', $('words').value);
+  store.set('hints', $('hints').value);
+  out.replaceChildren(el('h2', { textContent: 'Pistes actualitzades' }));
+
+  if (!$('hints').value.trim()) return out.append(el('p', { className: 'soft', textContent: 'Enganxeu les pistes i apareixeran aquí.' }));
+  const h = parseHints($('hints').value);
+  if (!h.grid) return out.append(el('p', { textContent: 'No hi trobo la graella. Copieu les pistes senceres, començant per la fila de números (3, 4, 5…).' }));
+
+  const { words, rejected, declared } = parseWords($('words').value, gameRules(h).valid);
+  const r = update(h, words);
+
+  out.append(el('p', {}, 'Queden ', el('strong', { textContent: r.total.left }), ` paraules de ${r.total.was}. N'heu trobat ${words.length}.`));
+
+  const warn = el('ul', { id: 'warn' });
+  if (rejected.length) warn.append(el('li', { textContent: `No descomptades, no encaixen amb les lletres d'aquestes pistes: ${rejected.join(', ')}` }));
+  if (r.misfits.size) warn.append(el('li', { textContent: `No quadren amb les pistes: ${[...r.misfits].join(', ')}. Són del mateix dia?` }));
+  if (declared !== null && declared !== words.length + rejected.length) warn.append(el('li', { textContent: `El joc diu ${declared} paraules, però n'he llegit ${words.length + rejected.length}. Potser falta un tros del text.` }));
+  if (warn.children.length) out.append(warn);
+
+  const body = el('tbody');
+  for (const [l, cells] of r.rows) body.append(el('tr', {}, el('th', { textContent: l.toUpperCase(), scope: 'row' }), ...cells.map(td), td(r.rowTotals.get(l))));
+  body.append(el('tr', {}, el('th', { textContent: 'Σ', scope: 'row' }), ...r.colTotals.map(td), td(r.total)));
+  out.append(el('div', { className: 'scroll' }, el('table', {},
+    el('thead', {}, el('tr', {}, el('td'), ...[...r.lengths, 'Σ'].map(n => el('th', { textContent: n, scope: 'col' })))), body)));
+
+  for (const [key] of SECTIONS) {
+    if (!r[key]?.size) continue;
+    out.append(el('h3', { textContent: TITLES[key] }), el('div', { className: 'chips' },
+      ...[...r[key]].map(([k, c]) => mark(el('span', { className: 'chip', textContent: byLength(key) ? `${c.left} de ${k} lletres` : `${k}-${c.left}` }), c))));
+  }
+
+  const copy = el('button', { textContent: 'Copia les pistes actualitzades' });
+  copy.onclick = async () => {
+    const text = toText(r);
+    try { await navigator.clipboard.writeText(text); }
+    catch {
+      const t = el('textarea', { value: text });
+      document.body.append(t); t.select(); document.execCommand('copy'); t.remove();
+    }
+    copy.textContent = 'Copiades';
+    setTimeout(() => { copy.textContent = 'Copia les pistes actualitzades'; }, 1500);
+  };
+  out.append(el('div', { className: 'buttons' }, copy),
+    el('p', { className: 'soft', textContent: 'En groc, el que ha canviat per les vostres paraules.' }));
+}
+
+for (const id of ['words', 'hints']) { $(id).value = store.get(id); $(id).addEventListener('input', render); }
+$('clear').onclick = () => { $('words').value = $('hints').value = ''; render(); $('words').focus(); };
+render();
+</script>
+</body>
+</html>
